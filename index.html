@@ -1,0 +1,644 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Confluence Trade Assistant</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body class="bg-slate-950 m-0 p-0 text-slate-200 font-sans selection:bg-indigo-500/40">
+  <div id="root"></div>
+
+  <script type="text/babel" data-type="module">
+    import React, { useEffect, useMemo, useState } from 'https://esm.sh/react@18.2.0';
+    import { createRoot } from 'https://esm.sh/react-dom@18.2.0/client';
+    import { initializeApp } from 'https://esm.sh/firebase@10.12.4/app';
+    import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from 'https://esm.sh/firebase@10.12.4/auth';
+    import { getFirestore, doc, onSnapshot, setDoc } from 'https://esm.sh/firebase@10.12.4/firestore';
+
+    // --- FIREBASE CONFIGURATION ---
+    const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {
+      apiKey: 'AIzaSyBSW_glc-P3EiWWYti6G7mUibWxK4V02-M',
+      authDomain: 'confluence-58010.firebaseapp.com',
+      projectId: 'confluence-58010',
+      storageBucket: 'confluence-58010.firebasestorage.app',
+      messagingSenderId: '760283545658',
+      appId: '1:760283545658:web:5ae8886919d4c89001f503',
+      measurementId: 'G-KL1QYGETS8'
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    const db = getFirestore(app);
+
+    const defaultParams = {
+      rsiLength: 14,
+      adxLength: 14,
+      maFast: 20,
+      maMid: 50,
+      maSlow: 200,
+      bollingerLength: 20,
+      bollingerStd: 2,
+      stochasticLength: 14,
+      stochasticSignal: 3,
+      macdFast: 12,
+      macdSlow: 26,
+      macdSignal: 9,
+      mfiLength: 14,
+      volumeAvgLength: 20,
+      divergenceLookback: 10,
+      srLookback: 5,
+      srTolerancePct: 0.6
+    };
+
+    const riskProfiles = {
+      conservative: { stopBufferPct: 0.8, minRR: 2.5 },
+      moderate: { stopBufferPct: 0.6, minRR: 2.0 },
+      aggressive: { stopBufferPct: 0.4, minRR: 1.5 }
+    };
+
+    const timeframeMap = {
+      '1D': 'D',
+      '4H': '240',
+      '15M': '15'
+    };
+
+    const emptyResult = {
+      bias: 'Neutral',
+      score: 0,
+      breakdown: [],
+      supports: [],
+      resistances: [],
+      suggestions: [],
+      indicators: null,
+      asJson: null
+    };
+
+    const toNum = (v) => Number.parseFloat(v);
+    const round = (v, d = 2) => Number.isFinite(v) ? Number(v.toFixed(d)) : null;
+
+    function sma(values, period) {
+      const out = Array(values.length).fill(null);
+      let sum = 0;
+      for (let i = 0; i < values.length; i++) {
+        sum += values[i];
+        if (i >= period) sum -= values[i - period];
+        if (i >= period - 1) out[i] = sum / period;
+      }
+      return out;
+    }
+
+    function ema(values, period) {
+      const out = Array(values.length).fill(null);
+      const k = 2 / (period + 1);
+      let prev = null;
+      for (let i = 0; i < values.length; i++) {
+        const val = values[i];
+        if (val == null) continue;
+        if (prev == null) prev = val;
+        else prev = val * k + prev * (1 - k);
+        out[i] = prev;
+      }
+      return out;
+    }
+
+    function stddev(values, period) {
+      const out = Array(values.length).fill(null);
+      for (let i = period - 1; i < values.length; i++) {
+        const slice = values.slice(i - period + 1, i + 1);
+        const mean = slice.reduce((a, b) => a + b, 0) / period;
+        const variance = slice.reduce((a, b) => a + (b - mean) ** 2, 0) / period;
+        out[i] = Math.sqrt(variance);
+      }
+      return out;
+    }
+
+    function rsi(closes, period = 14) {
+      const out = Array(closes.length).fill(null);
+      let gains = 0, losses = 0;
+      for (let i = 1; i <= period; i++) {
+        const ch = closes[i] - closes[i - 1];
+        if (ch >= 0) gains += ch; else losses -= ch;
+      }
+      let avgGain = gains / period;
+      let avgLoss = losses / period;
+      out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+      for (let i = period + 1; i < closes.length; i++) {
+        const ch = closes[i] - closes[i - 1];
+        const gain = Math.max(ch, 0);
+        const loss = Math.max(-ch, 0);
+        avgGain = (avgGain * (period - 1) + gain) / period;
+        avgLoss = (avgLoss * (period - 1) + loss) / period;
+        out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+      }
+      return out;
+    }
+
+    function macd(closes, fast = 12, slow = 26, signal = 9) {
+      const fastEma = ema(closes, fast);
+      const slowEma = ema(closes, slow);
+      const line = closes.map((_, i) => fastEma[i] != null && slowEma[i] != null ? fastEma[i] - slowEma[i] : null);
+      const signalLine = ema(line.map(v => v ?? 0), signal);
+      const hist = line.map((v, i) => v != null && signalLine[i] != null ? v - signalLine[i] : null);
+      return { line, signal: signalLine, hist };
+    }
+
+    function adx(highs, lows, closes, period = 14) {
+      const n = closes.length;
+      const tr = Array(n).fill(null);
+      const plusDM = Array(n).fill(0);
+      const minusDM = Array(n).fill(0);
+      for (let i = 1; i < n; i++) {
+        const upMove = highs[i] - highs[i - 1];
+        const downMove = lows[i - 1] - lows[i];
+        plusDM[i] = upMove > downMove && upMove > 0 ? upMove : 0;
+        minusDM[i] = downMove > upMove && downMove > 0 ? downMove : 0;
+        tr[i] = Math.max(highs[i] - lows[i], Math.abs(highs[i] - closes[i - 1]), Math.abs(lows[i] - closes[i - 1]));
+      }
+      const atr = ema(tr.map(v => v ?? 0), period);
+      const plusDI = Array(n).fill(null);
+      const minusDI = Array(n).fill(null);
+      const dx = Array(n).fill(null);
+      const plusDMs = ema(plusDM, period);
+      const minusDMs = ema(minusDM, period);
+      for (let i = 0; i < n; i++) {
+        if (!atr[i]) continue;
+        plusDI[i] = (plusDMs[i] / atr[i]) * 100;
+        minusDI[i] = (minusDMs[i] / atr[i]) * 100;
+        const den = plusDI[i] + minusDI[i];
+        dx[i] = den === 0 ? 0 : (Math.abs(plusDI[i] - minusDI[i]) / den) * 100;
+      }
+      const adxLine = ema(dx.map(v => v ?? 0), period);
+      return { adx: adxLine, plusDI, minusDI };
+    }
+
+    function stochastic(highs, lows, closes, period = 14, signal = 3) {
+      const k = Array(closes.length).fill(null);
+      for (let i = period - 1; i < closes.length; i++) {
+        const h = Math.max(...highs.slice(i - period + 1, i + 1));
+        const l = Math.min(...lows.slice(i - period + 1, i + 1));
+        k[i] = h === l ? 50 : ((closes[i] - l) / (h - l)) * 100;
+      }
+      const d = sma(k.map(v => v ?? 0), signal);
+      return { k, d };
+    }
+
+    function mfi(highs, lows, closes, volumes, period = 14) {
+      const tp = closes.map((c, i) => (highs[i] + lows[i] + c) / 3);
+      const pmf = Array(closes.length).fill(0);
+      const nmf = Array(closes.length).fill(0);
+      for (let i = 1; i < closes.length; i++) {
+        const mf = tp[i] * volumes[i];
+        if (tp[i] > tp[i - 1]) pmf[i] = mf;
+        else if (tp[i] < tp[i - 1]) nmf[i] = mf;
+      }
+      const out = Array(closes.length).fill(null);
+      for (let i = period; i < closes.length; i++) {
+        const pos = pmf.slice(i - period + 1, i + 1).reduce((a, b) => a + b, 0);
+        const neg = nmf.slice(i - period + 1, i + 1).reduce((a, b) => a + b, 0);
+        if (neg === 0) out[i] = 100;
+        else {
+          const ratio = pos / neg;
+          out[i] = 100 - 100 / (1 + ratio);
+        }
+      }
+      return out;
+    }
+
+    function vwap(highs, lows, closes, volumes) {
+      const out = Array(closes.length).fill(null);
+      let ctpv = 0, cv = 0;
+      for (let i = 0; i < closes.length; i++) {
+        const tp = (highs[i] + lows[i] + closes[i]) / 3;
+        ctpv += tp * volumes[i];
+        cv += volumes[i];
+        out[i] = cv === 0 ? null : ctpv / cv;
+      }
+      return out;
+    }
+
+    function bollinger(closes, len = 20, std = 2) {
+      const mid = sma(closes, len);
+      const sig = stddev(closes, len);
+      return {
+        mid,
+        upper: mid.map((m, i) => m != null && sig[i] != null ? m + sig[i] * std : null),
+        lower: mid.map((m, i) => m != null && sig[i] != null ? m - sig[i] * std : null)
+      };
+    }
+
+    function linearSlope(values) {
+      const n = values.length;
+      const xs = Array.from({ length: n }, (_, i) => i + 1);
+      const xMean = (n + 1) / 2;
+      const yMean = values.reduce((a, b) => a + b, 0) / n;
+      let num = 0, den = 0;
+      for (let i = 0; i < n; i++) {
+        num += (xs[i] - xMean) * (values[i] - yMean);
+        den += (xs[i] - xMean) ** 2;
+      }
+      return den === 0 ? 0 : num / den;
+    }
+
+    function findPivotZones(candles, lookback = 5, tolerancePct = 0.6) {
+      const pivotsHigh = [];
+      const pivotsLow = [];
+      for (let i = lookback; i < candles.length - lookback; i++) {
+        const h = candles[i].high;
+        const l = candles[i].low;
+        const left = candles.slice(i - lookback, i);
+        const right = candles.slice(i + 1, i + lookback + 1);
+        if (left.every(c => c.high <= h) && right.every(c => c.high <= h)) pivotsHigh.push(h);
+        if (left.every(c => c.low >= l) && right.every(c => c.low >= l)) pivotsLow.push(l);
+      }
+
+      const cluster = (vals) => {
+        const sorted = [...vals].sort((a, b) => a - b);
+        const zones = [];
+        sorted.forEach((v) => {
+          const zone = zones.find(z => Math.abs((v - z.center) / z.center) * 100 <= tolerancePct);
+          if (zone) {
+            zone.values.push(v);
+            zone.center = zone.values.reduce((a, b) => a + b, 0) / zone.values.length;
+            zone.min = Math.min(...zone.values);
+            zone.max = Math.max(...zone.values);
+            zone.touches = zone.values.length;
+          } else {
+            zones.push({ center: v, min: v, max: v, values: [v], touches: 1 });
+          }
+        });
+        return zones.filter(z => z.touches >= 2).sort((a, b) => b.touches - a.touches);
+      };
+
+      return {
+        support: cluster(pivotsLow),
+        resistance: cluster(pivotsHigh)
+      };
+    }
+
+    function scoreConfluence(candles, indicators, params) {
+      const last = candles.length - 1;
+      const prev = candles.length - 2;
+      const close = candles[last].close;
+      const result = [];
+
+      const add = (name, score, reason) => result.push({ name, score, reason });
+
+      add('Price vs MA50', close > indicators.ma50[last] ? 1 : -1, close > indicators.ma50[last] ? 'Price above MA50' : 'Price below MA50');
+      add('MACD', indicators.macd.line[last] > indicators.macd.signal[last] && indicators.macd.hist[last] > 0 ? 1 : -1,
+        indicators.macd.line[last] > indicators.macd.signal[last] ? 'MACD bullish crossover/positive momentum' : 'MACD bearish crossover/negative momentum');
+      add('RSI', indicators.rsi[last] > 50 && indicators.rsi[last] > indicators.rsi[prev] ? 1 : indicators.rsi[last] < 50 && indicators.rsi[last] < indicators.rsi[prev] ? -1 : 0,
+        `RSI ${round(indicators.rsi[last], 1)}`);
+      add('ADX trend strength', indicators.adx.adx[last] > 20 ? (indicators.adx.plusDI[last] > indicators.adx.minusDI[last] ? 1 : -1) : 0,
+        `ADX ${round(indicators.adx.adx[last], 1)}`);
+
+      const avgVol = indicators.volAvg[last] ?? candles[last].volume;
+      const upDay = candles[last].close > candles[last].open;
+      const volScore = candles[last].volume > avgVol
+        ? (upDay ? 1 : -1)
+        : 0;
+      add('Volume confirmation', volScore, `Volume ${round((candles[last].volume / avgVol) * 100, 1)}% of average`);
+
+      add('MFI level', indicators.mfi[last] < 20 ? 1 : indicators.mfi[last] > 80 ? -1 : 0, `MFI ${round(indicators.mfi[last], 1)}`);
+
+      const pSlope = linearSlope(candles.slice(-params.divergenceLookback).map(c => c.close));
+      const mfiSlice = indicators.mfi.slice(-params.divergenceLookback).filter(v => v != null);
+      const mSlope = mfiSlice.length >= 3 ? linearSlope(mfiSlice) : 0;
+      const bullDiv = pSlope < 0 && mSlope > 0;
+      const bearDiv = pSlope > 0 && mSlope < 0;
+      add('MFI divergence', bullDiv ? 1 : bearDiv ? -1 : 0, bullDiv ? 'Bullish divergence' : bearDiv ? 'Bearish divergence' : 'No clear divergence');
+
+      const total = result.reduce((a, b) => a + b.score, 0);
+      let bias = 'Neutral';
+      if (total >= 5) bias = 'Strongly Bullish';
+      else if (total >= 2) bias = 'Mildly Bullish';
+      else if (total <= -5) bias = 'Strongly Bearish';
+      else if (total <= -2) bias = 'Mildly Bearish';
+
+      return { total, result, bias };
+    }
+
+    function suggestTrades(candles, confluence, zones, riskProfile) {
+      const current = candles[candles.length - 1].close;
+      const { minRR, stopBufferPct } = riskProfiles[riskProfile];
+      const supports = zones.support.filter(z => z.center < current).sort((a, b) => b.center - a.center);
+      const resistances = zones.resistance.filter(z => z.center > current).sort((a, b) => a.center - b.center);
+      const suggestions = [];
+
+      const nearZone = (price, zone) => Math.abs((price - zone.center) / zone.center) * 100 <= 1.2;
+
+      if (confluence.total >= 2 && supports[0] && resistances[0] && nearZone(current, supports[0])) {
+        const entry = Math.max(current, supports[0].center);
+        const stop = supports[0].min * (1 - stopBufferPct / 100);
+        const target1 = resistances[0].center;
+        const target2 = resistances[1]?.center ?? target1 * 1.03;
+        const risk = entry - stop;
+        const reward = target1 - entry;
+        const rr = reward / Math.max(risk, 0.0001);
+        if (rr >= minRR) suggestions.push({ direction: 'Long', entryZone: [round(supports[0].min), round(supports[0].max)], entry: round(entry), stop: round(stop), target1: round(target1), target2: round(target2), rr: round(rr), rationale: 'Bullish confluence and price is near support with acceptable risk/reward.' });
+      }
+
+      if (confluence.total <= -2 && resistances[0] && supports[0] && nearZone(current, resistances[0])) {
+        const entry = Math.min(current, resistances[0].center);
+        const stop = resistances[0].max * (1 + stopBufferPct / 100);
+        const target1 = supports[0].center;
+        const target2 = supports[1]?.center ?? target1 * 0.97;
+        const risk = stop - entry;
+        const reward = entry - target1;
+        const rr = reward / Math.max(risk, 0.0001);
+        if (rr >= minRR) suggestions.push({ direction: 'Short', entryZone: [round(resistances[0].min), round(resistances[0].max)], entry: round(entry), stop: round(stop), target1: round(target1), target2: round(target2), rr: round(rr), rationale: 'Bearish confluence and price is near resistance with acceptable risk/reward.' });
+      }
+
+      if (!suggestions.length) {
+        suggestions.push({
+          direction: 'Wait',
+          rationale: 'No high-quality setup right now. Monitor price interaction with nearest support/resistance and wait for better confluence or improved R/R.'
+        });
+      }
+
+      return suggestions;
+    }
+
+    async function fetchStooq(symbol) {
+      const url = `https://stooq.com/q/d/l/?s=${symbol.toLowerCase()}.us&i=d`;
+      const proxied = `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`;
+      const res = await fetch(proxied);
+      if (!res.ok) throw new Error('Data provider unavailable');
+      const text = await res.text();
+      const rows = text.trim().split('\n').slice(1);
+      return rows.map((row) => {
+        const [date, open, high, low, close, volume] = row.split(',');
+        return { date, open: toNum(open), high: toNum(high), low: toNum(low), close: toNum(close), volume: toNum(volume) };
+      }).filter(c => Number.isFinite(c.close));
+    }
+
+    function resample(candles, timeframe) {
+      if (timeframe === '1D') return candles;
+      const bucket = timeframeMap[timeframe] === '240' ? 4 : 1; // simplistic for demo
+      if (bucket === 1) return candles.slice(-240);
+      const out = [];
+      for (let i = 0; i < candles.length; i += bucket) {
+        const g = candles.slice(i, i + bucket);
+        if (!g.length) continue;
+        out.push({
+          date: g[g.length - 1].date,
+          open: g[0].open,
+          close: g[g.length - 1].close,
+          high: Math.max(...g.map(x => x.high)),
+          low: Math.min(...g.map(x => x.low)),
+          volume: g.reduce((a, b) => a + b.volume, 0)
+        });
+      }
+      return out;
+    }
+
+    function analyze(candles, riskProfile, params) {
+      const c = candles.slice(-420);
+      const closes = c.map(x => x.close);
+      const highs = c.map(x => x.high);
+      const lows = c.map(x => x.low);
+      const volumes = c.map(x => x.volume);
+
+      const indicators = {
+        ma20: ema(closes, params.maFast),
+        ma50: ema(closes, params.maMid),
+        ma200: ema(closes, params.maSlow),
+        rsi: rsi(closes, params.rsiLength),
+        macd: macd(closes, params.macdFast, params.macdSlow, params.macdSignal),
+        adx: adx(highs, lows, closes, params.adxLength),
+        stochastic: stochastic(highs, lows, closes, params.stochasticLength, params.stochasticSignal),
+        mfi: mfi(highs, lows, closes, volumes, params.mfiLength),
+        volAvg: sma(volumes, params.volumeAvgLength),
+        bollinger: bollinger(closes, params.bollingerLength, params.bollingerStd),
+        vwap: vwap(highs, lows, closes, volumes)
+      };
+
+      const confluence = scoreConfluence(c, indicators, params);
+      const zones = findPivotZones(c, params.srLookback, params.srTolerancePct);
+      const suggestions = suggestTrades(c, confluence, zones, riskProfile);
+      const current = c[c.length - 1];
+
+      const payload = {
+        symbol: null,
+        timestamp: new Date().toISOString(),
+        bias: confluence.bias,
+        confluenceScore: confluence.total,
+        confluenceBreakdown: confluence.result,
+        supportZones: zones.support.slice(0, 5).map(z => ({ min: round(z.min), max: round(z.max), center: round(z.center), touches: z.touches })),
+        resistanceZones: zones.resistance.slice(0, 5).map(z => ({ min: round(z.min), max: round(z.max), center: round(z.center), touches: z.touches })),
+        suggestions,
+        latestPrice: round(current.close),
+        indicators: {
+          rsi: round(indicators.rsi.at(-1), 2),
+          macd: round(indicators.macd.line.at(-1), 4),
+          macdSignal: round(indicators.macd.signal.at(-1), 4),
+          adx: round(indicators.adx.adx.at(-1), 2),
+          mfi: round(indicators.mfi.at(-1), 2),
+          ma20: round(indicators.ma20.at(-1), 2),
+          ma50: round(indicators.ma50.at(-1), 2),
+          ma200: round(indicators.ma200.at(-1), 2),
+          stochasticK: round(indicators.stochastic.k.at(-1), 2),
+          stochasticD: round(indicators.stochastic.d.at(-1), 2),
+          vwap: round(indicators.vwap.at(-1), 2),
+          bollingerUpper: round(indicators.bollinger.upper.at(-1), 2),
+          bollingerLower: round(indicators.bollinger.lower.at(-1), 2)
+        }
+      };
+
+      return {
+        bias: confluence.bias,
+        score: confluence.total,
+        breakdown: confluence.result,
+        supports: payload.supportZones,
+        resistances: payload.resistanceZones,
+        suggestions,
+        indicators: payload.indicators,
+        asJson: payload
+      };
+    }
+
+    function makeSynthetic(type = 'bull') {
+      const candles = [];
+      let p = type === 'bull' ? 100 : 180;
+      for (let i = 0; i < 320; i++) {
+        const drift = type === 'bull' ? 0.35 : type === 'bear' ? -0.35 : type === 'reversal' ? (i < 180 ? -0.3 : 0.5) : Math.sin(i / 12) * 0.08;
+        const noise = (Math.random() - 0.5) * 1.2;
+        const open = p;
+        const close = Math.max(5, p + drift + noise);
+        const high = Math.max(open, close) + Math.random() * 0.8;
+        const low = Math.min(open, close) - Math.random() * 0.8;
+        const volume = 900000 + Math.floor(Math.random() * 300000) + (Math.abs(drift) > 0.3 ? 220000 : 0);
+        p = close;
+        candles.push({ date: `T${i}`, open, high, low, close, volume });
+      }
+      return candles;
+    }
+
+    function App() {
+      const [symbol, setSymbol] = useState('AAPL');
+      const [timeframe, setTimeframe] = useState('1D');
+      const [risk, setRisk] = useState('moderate');
+      const [loading, setLoading] = useState(false);
+      const [error, setError] = useState('');
+      const [result, setResult] = useState(emptyResult);
+      const [uid, setUid] = useState(null);
+      const [watchlist, setWatchlist] = useState(['AAPL', 'MSFT']);
+      const [tests, setTests] = useState([]);
+
+      useEffect(() => {
+        onAuthStateChanged(auth, (u) => setUid(u?.uid ?? null));
+        (async () => {
+          try {
+            if (typeof __initial_auth_token !== 'undefined') await signInWithCustomToken(auth, __initial_auth_token);
+            else await signInAnonymously(auth);
+          } catch (_) {
+            await signInAnonymously(auth);
+          }
+        })();
+      }, []);
+
+      useEffect(() => {
+        if (!uid) return;
+        const ref = doc(db, 'watchlists', uid);
+        return onSnapshot(ref, (snap) => {
+          if (snap.exists() && Array.isArray(snap.data().symbols)) setWatchlist(snap.data().symbols);
+        });
+      }, [uid]);
+
+      const persistWatchlist = async (symbols) => {
+        if (!uid) return;
+        await setDoc(doc(db, 'watchlists', uid), { symbols, updatedAt: new Date().toISOString() }, { merge: true });
+      };
+
+      const run = async () => {
+        setLoading(true);
+        setError('');
+        try {
+          let candles = await fetchStooq(symbol);
+          candles = resample(candles, timeframe);
+          if (candles.length < 220) throw new Error('Not enough bars returned for selected symbol/timeframe.');
+          const out = analyze(candles, risk, defaultParams);
+          out.asJson.symbol = symbol.toUpperCase();
+          setResult(out);
+        } catch (e) {
+          setError(`${e.message}. Falling back to synthetic sample data.`);
+          const out = analyze(makeSynthetic('range'), risk, defaultParams);
+          out.asJson.symbol = `${symbol.toUpperCase()}(SYNTH)`;
+          setResult(out);
+        } finally {
+          setLoading(false);
+        }
+      };
+
+      const addTicker = async () => {
+        const t = symbol.toUpperCase().trim();
+        if (!t || watchlist.includes(t)) return;
+        const next = [...watchlist, t].slice(-12);
+        setWatchlist(next);
+        await persistWatchlist(next);
+      };
+
+      const runScenarioTests = () => {
+        const scenarios = [
+          { name: 'Strong bullish trend', type: 'bull' },
+          { name: 'Strong bearish trend', type: 'bear' },
+          { name: 'Range-bound market', type: 'range' },
+          { name: 'Recent reversal', type: 'reversal' }
+        ];
+        const rows = scenarios.map((s) => {
+          const out = analyze(makeSynthetic(s.type), 'moderate', defaultParams);
+          return { scenario: s.name, bias: out.bias, score: out.score, supports: out.supports.length, resistances: out.resistances.length, suggestion: out.suggestions[0].direction };
+        });
+        setTests(rows);
+      };
+
+      const biasColor = useMemo(() => {
+        if (result.score >= 2) return 'text-emerald-300';
+        if (result.score <= -2) return 'text-rose-300';
+        return 'text-amber-300';
+      }, [result.score]);
+
+      return (
+        <div className="max-w-7xl mx-auto p-6 space-y-6">
+          <h1 className="text-3xl font-bold">Stock Confluence Analyzer</h1>
+          <p className="text-slate-400">Quant-style confluence scoring, support/resistance zoning, and explainable trade setup generation.</p>
+
+          <div className="grid md:grid-cols-5 gap-3">
+            <input value={symbol} onChange={(e) => setSymbol(e.target.value.toUpperCase())} className="bg-slate-900 border border-slate-700 rounded px-3 py-2" placeholder="Ticker" />
+            <select value={timeframe} onChange={(e) => setTimeframe(e.target.value)} className="bg-slate-900 border border-slate-700 rounded px-3 py-2">
+              <option>1D</option><option>4H</option><option>15M</option>
+            </select>
+            <select value={risk} onChange={(e) => setRisk(e.target.value)} className="bg-slate-900 border border-slate-700 rounded px-3 py-2">
+              <option value="conservative">Conservative</option>
+              <option value="moderate">Moderate</option>
+              <option value="aggressive">Aggressive</option>
+            </select>
+            <button onClick={run} className="bg-indigo-600 hover:bg-indigo-500 rounded px-3 py-2">{loading ? 'Analyzing...' : 'Analyze'}</button>
+            <button onClick={addTicker} className="bg-slate-700 hover:bg-slate-600 rounded px-3 py-2">Save Ticker</button>
+          </div>
+
+          {error && <div className="bg-amber-900/30 border border-amber-700 text-amber-200 p-3 rounded">{error}</div>}
+
+          <div className="bg-slate-900 border border-slate-800 p-4 rounded">
+            <h2 className="text-xl font-semibold mb-2">Section 1: Market bias & confluence</h2>
+            <div className={`text-2xl font-bold ${biasColor}`}>{result.bias} (score: {result.score})</div>
+            <div className="grid md:grid-cols-2 gap-2 mt-3">
+              {result.breakdown.map((b, i) => (
+                <div key={i} className="bg-slate-800 p-2 rounded flex justify-between">
+                  <span>{b.name}</span><span className={b.score > 0 ? 'text-emerald-300' : b.score < 0 ? 'text-rose-300' : 'text-slate-300'}>{b.score} · {b.reason}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid md:grid-cols-2 gap-4">
+            <div className="bg-slate-900 border border-slate-800 p-4 rounded">
+              <h2 className="text-xl font-semibold mb-2">Section 2: Support zones</h2>
+              {result.supports.map((z, i) => <div key={i} className="text-sm py-1">{z.min} - {z.max} (touches: {z.touches})</div>)}
+            </div>
+            <div className="bg-slate-900 border border-slate-800 p-4 rounded">
+              <h2 className="text-xl font-semibold mb-2">Section 2: Resistance zones</h2>
+              {result.resistances.map((z, i) => <div key={i} className="text-sm py-1">{z.min} - {z.max} (touches: {z.touches})</div>)}
+            </div>
+          </div>
+
+          <div className="bg-slate-900 border border-slate-800 p-4 rounded">
+            <h2 className="text-xl font-semibold mb-2">Section 3: Trade suggestions</h2>
+            {result.suggestions.map((s, i) => (
+              <div key={i} className="bg-slate-800 p-3 rounded mb-2 text-sm">
+                <div className="font-semibold">{s.direction}</div>
+                <div>{s.rationale}</div>
+                {s.entry && <div>Entry: {s.entry} | Stop: {s.stop} | Target1: {s.target1} | Target2: {s.target2} | R/R: {s.rr}</div>}
+              </div>
+            ))}
+          </div>
+
+          <div className="bg-slate-900 border border-slate-800 p-4 rounded">
+            <h2 className="text-xl font-semibold mb-2">API JSON Output</h2>
+            <pre className="text-xs overflow-auto bg-slate-950 p-3 rounded border border-slate-800">{JSON.stringify(result.asJson, null, 2)}</pre>
+          </div>
+
+          <div className="bg-slate-900 border border-slate-800 p-4 rounded">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xl font-semibold">Validation scenario tests</h2>
+              <button onClick={runScenarioTests} className="bg-slate-700 hover:bg-slate-600 rounded px-3 py-2">Run tests</button>
+            </div>
+            <div className="mt-3 space-y-1 text-sm">
+              {tests.map((t, i) => <div key={i} className="bg-slate-800 p-2 rounded">{t.scenario}: {t.bias} (score {t.score}), supports={t.supports}, resistances={t.resistances}, setup={t.suggestion}</div>)}
+            </div>
+          </div>
+
+          <div className="bg-slate-900 border border-slate-800 p-4 rounded">
+            <h2 className="text-xl font-semibold mb-2">Saved tickers (Firebase)</h2>
+            <div className="flex flex-wrap gap-2">{watchlist.map((t) => <button key={t} onClick={() => setSymbol(t)} className="px-2 py-1 bg-slate-800 rounded border border-slate-700">{t}</button>)}</div>
+            <div className="text-xs text-slate-400 mt-2">UID: {uid ?? 'signing in...'}</div>
+          </div>
+        </div>
+      );
+    }
+
+    createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
